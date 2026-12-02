@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.forex.forex_platform.repository.HoldingRepository;
 import com.forex.forex_platform.repository.LimitOrderRepository;
 import com.forex.forex_platform.repository.PriceAlertRepository;
+import com.forex.forex_platform.repository.RecurringBuyRepository;
 import com.forex.forex_platform.repository.UserRepository;
 import com.forex.forex_platform.repository.WalletRepository;
 import com.forex.forex_platform.repository.WalletTransactionRepository;
@@ -53,6 +54,9 @@ class TradingIntegrationTests {
     private LimitOrderRepository orderRepository;
 
     @Autowired
+    private RecurringBuyRepository recurringBuyRepository;
+
+    @Autowired
     private HoldingRepository holdingRepository;
 
     @Autowired
@@ -62,6 +66,7 @@ class TradingIntegrationTests {
     void cleanDatabase() {
         alertRepository.deleteAll();
         orderRepository.deleteAll();
+        recurringBuyRepository.deleteAll();
         transactionRepository.deleteAll();
         holdingRepository.deleteAll();
         walletRepository.deleteAll();

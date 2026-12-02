@@ -3,6 +3,7 @@ package com.forex.forex_platform.scheduling;
 import com.forex.forex_platform.service.AlertService;
 import com.forex.forex_platform.service.CryptoPriceService;
 import com.forex.forex_platform.service.OrderService;
+import com.forex.forex_platform.service.RecurringBuyService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -20,6 +21,7 @@ public class MarketJobs {
     private final CryptoPriceService cryptoPriceService;
     private final OrderService orderService;
     private final AlertService alertService;
+    private final RecurringBuyService recurringBuyService;
 
     /** Refreshes crypto prices; each refresh is pushed to WebSocket clients. */
     @Scheduled(fixedDelayString = "${app.crypto.refresh-ms:5000}")
@@ -42,6 +44,19 @@ public class MarketJobs {
             }
         } catch (RuntimeException e) {
             log.error("Order/alert matching failed", e);
+        }
+    }
+
+    /** Runs recurring buys (auto-invest plans) that are due. */
+    @Scheduled(fixedDelayString = "${app.recurring.check-ms:60000}", initialDelay = 15000)
+    public void runRecurringBuys() {
+        try {
+            int bought = recurringBuyService.runDue();
+            if (bought > 0) {
+                log.info("Recurring buys: {} plan(s) bought", bought);
+            }
+        } catch (RuntimeException e) {
+            log.error("Recurring buys failed", e);
         }
     }
 }

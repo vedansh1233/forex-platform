@@ -41,7 +41,7 @@ Running the app needs a local PostgreSQL database named `forex`. Configure it wi
 | `CRYPTO_REFRESH_MS` | `5000` | How often crypto prices are refreshed and pushed over the WebSocket |
 | `SCHEDULING_ENABLED` / `ORDERS_MATCH_MS` | `true` / `10000` | Background jobs (crypto refresh, limit-order matching, alerts) and the matching interval |
 
-**Schema: Flyway.** Migrations live in `src/main/resources/db/migration` (`V1__baseline.sql`, `V2__multi_asset_precision.sql`, `V3__orders_and_alerts.sql`); Hibernate runs with `ddl-auto=validate`. `V1` uses `CREATE TABLE IF NOT EXISTS` and `baseline-version=0`, so databases created by the older `ddl-auto=update` setup migrate cleanly. Every schema change needs a new `V<n>__*.sql` file. Keep the SQL portable: it must run on PostgreSQL and on H2 in PostgreSQL mode (the tests run the same migrations). Use `ALTER COLUMN x SET DATA TYPE ...`, which both accept.
+**Schema: Flyway.** Migrations live in `src/main/resources/db/migration` (`V1__baseline.sql`, `V2__multi_asset_precision.sql`, `V3__orders_and_alerts.sql`, `V4__recurring_buys.sql`); Hibernate runs with `ddl-auto=validate`. `V1` uses `CREATE TABLE IF NOT EXISTS` and `baseline-version=0`, so databases created by the older `ddl-auto=update` setup migrate cleanly. Every schema change needs a new `V<n>__*.sql` file. Keep the SQL portable: it must run on PostgreSQL and on H2 in PostgreSQL mode (the tests run the same migrations). Use `ALTER COLUMN x SET DATA TYPE ...`, which both accept.
 
 - Swagger UI: `http://localhost:8080/swagger-ui.html` (use the "Authorize" button to paste a JWT)
 - OpenAPI spec: `http://localhost:8080/v3/api-docs` (can generate a typed frontend client)
@@ -81,6 +81,11 @@ Auth is stateless: send `Authorization: Bearer <token>` on every protected call.
 | GET | `/api/alerts` | yes | 200 `AlertResponse[]` | 50 most recent, newest first |
 | POST | `/api/alerts/{id}/cancel` | yes | 200 `AlertResponse` | 409 unless ACTIVE; 404 if not yours |
 | POST | `/api/alerts/mark-seen` | yes | 204 | Marks every triggered alert as seen (clears the notification badge) |
+| POST | `/api/recurring-buys` | yes | 201 `RecurringBuyResponse` | `{from, to, amount, frequency: DAILY|WEEKLY|BIWEEKLY|MONTHLY}`; runs the first buy immediately (400 if funds are short); max 10 active or paused (409) |
+| GET | `/api/recurring-buys` | yes | 200 `RecurringBuyResponse[]` | 50 most recent, newest first |
+| POST | `/api/recurring-buys/{id}/pause` / `resume` / `cancel` | yes | 200 `RecurringBuyResponse` | 409 if the status doesn't allow it; 404 if not yours |
+| GET | `/api/portfolio/performance?days=30` | yes | 200 `PerformanceResponse` | days 7–365; 404 without a wallet |
+| GET | `/api/portfolio/leaderboard` | yes | 200 `LeaderboardResponse` | Top 10 by return, plus your own entry |
 
 - `AuthResponse`: `{token, tokenType: "Bearer", expiresIn (seconds), user: UserResponse}`
 - `UserResponse`: `{id, fullName, email, role, createdAt}`
@@ -95,6 +100,9 @@ Auth is stateless: send `Authorization: Bearer <token>` on every protected call.
 - `CryptoPricesResponse`: `{source: "COINBASE"|"SIMULATED", updatedAt, prices: [{symbol, name, priceUsd, change24h (%)}]}`
 - `OrderResponse`: `{id, from, to, amount, targetRate, status: OPEN|FILLED|CANCELLED|FAILED, createdAt, closedAt, currentRate, fillRate, receivedAmount, transactionId, failureReason}`. `currentRate` is set only while OPEN.
 - `AlertResponse`: `{id, base, quote, direction, targetRate, status: ACTIVE|TRIGGERED|CANCELLED, seen, createdAt, triggeredAt, triggeredRate, currentRate}`
+- `RecurringBuyResponse`: `{id, from, to, amount, frequency, status: ACTIVE|PAUSED|CANCELLED, createdAt, nextRunAt (null when cancelled), lastRunAt, executions, totalSpent, totalReceived, averageRate (to per 1 from), lastError}`
+- `PerformanceResponse`: `{totalValue, netDeposits, pnl, pnlPercent, realizedPnl, unrealizedPnl, cash, positions: [{asset, amount, costBasis, averageCost, value, pnl, pnlPercent}], history: [{date, value}]}` (USD). `history` is today's holdings valued at each day's close (today at live prices), empty if price history is unavailable.
+- `LeaderboardResponse`: `{traders, top: [Entry], you: Entry|null}`; `Entry` = `{rank, name ("Alex M."), totalValue, returnPercent, topAsset, you}`
 
 Every error (including 401/403 from Spring Security) uses this shape: `ErrorResponse {timestamp, status, error, message, path, fieldErrors?}`. `fieldErrors` (`field -> message`) appears only on 400 validation failures. Status codes: 400 validation, malformed body, or bad/missing query parameter; 401 missing, invalid, or expired token or bad credentials; 404 not found; 409 conflict; 503 prices unavailable (only when the simulated fallback is disabled); 500 unexpected. Emails are trimmed and lower-cased, so login is case-insensitive. `BigDecimal`s are written as plain numbers (`spring.jackson.generator.write-bigdecimal-as-plain`), never `1E-8`.
 
@@ -110,6 +118,8 @@ Every error (including 401/403 from Spring Security) uses this shape: `ErrorResp
 - **Conversion.** All balance changes go through `service/impl/WalletLedger`, used by market conversions and limit-order fills alike. The rate is fetched *before* the wallet's pessimistic row lock (`findByUserForUpdate` / `findByIdForUpdate`), so a slow price feed never holds the lock. Funds are checked under the lock. The received amount is `amount × rate` **rounded down** to the target asset's decimals.
 - **Limit orders.** `OrderServiceImpl.matchOpenOrders` (every 10 s) gets one rate per pair and calls `OrderFiller.tryFill`. That method runs in its own transaction: it locks the wallet *first* and then re-reads the order, so a cancel (which takes the same lock) can't race a fill. Funds are checked at placement and again at fill, but not reserved; an order whose funds were spent meanwhile ends FAILED with a reason.
 - **Alerts.** `AlertServiceImpl.checkActiveAlerts` triggers via a conditional `UPDATE ... WHERE status = ACTIVE`, so a trigger and a cancel can't both win. Each alert fires once.
+- **Recurring buys.** `RecurringBuyServiceImpl.runDue` (every 60 s, `app.recurring.check-ms`) runs due plans through `RecurringBuyExecutor.runIfDue`, which uses the same lock-then-reread order as `OrderFiller`. Missed runs are skipped, not caught up. A run without funds keeps the plan ACTIVE and records `lastError`.
+- **Performance.** `PortfolioService` replays the ledger with the average-cost method: converting an asset carries its share of cost into the target; converting into USD realizes the difference. Leaderboard return = (live value − deposits) / deposits.
 
 ## Architecture
 
@@ -150,9 +160,10 @@ Base package: `com.forex.forex_platform` (underscore, because the hyphenated pac
   - `ApiIntegrationTests`: auth, user and infra
   - `TradingIntegrationTests`: currency rates, conversion and history
   - `CryptoOrdersAlertsIntegrationTests`: market endpoints, crypto trading, orders and alerts
+  - `PortfolioRecurringIntegrationTests`: recurring buys, performance and leaderboard
   - `PriceStreamWebSocketTests`: the WebSocket, on a real port
   - Cache and fallback logic is unit-tested in `service/RatesServiceTest` and `service/CryptoPriceServiceTest`, with fake providers and a clock.
-- Test classes that touch the database delete rows in foreign-key order: alerts → orders → transactions → holdings → wallets → users.
+- Test classes that touch the database delete rows in foreign-key order: alerts → orders → recurring buys → transactions → holdings → wallets → users.
 - Don't return Spring's `Page` directly; wrap it in `PageResponse`.
 - New public routes must be added to the `permitAll()` list in `SecurityConfig`.
 - Never commit secrets. Use environment variables or the gitignored `application-local.properties`.
